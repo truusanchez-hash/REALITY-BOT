@@ -140,10 +140,15 @@ async def ciclo(s, api, op, enviadas):
                 enviadas[(simbolo, x["lado"])] = x["time"]
                 total.append(simbolo)
                 # se actúa al momento, sin esperar a terminar el escaneo
-                if len(total) <= MAX_SENALES:
+                mostrada = len(total) <= MAX_SENALES
+                if mostrada:
                     await telegram(s, mensaje(simbolo, x))
                 if op:
-                    await op.abrir(simbolo, x)
+                    motivo = await op.abrir(simbolo, x)
+                    if motivo:
+                        log.info("%s sin operación: %s", simbolo, motivo)
+                        if mostrada:
+                            await telegram(s, f"ℹ️ {html.escape(simbolo)}: sin operación · {motivo}")
             except Exception as e:
                 errores.append(f"{simbolo}: {e}")
 

@@ -3,10 +3,17 @@ import asyncio
 import hashlib
 import hmac
 import time
-from urllib.parse import urlencode
+from decimal import Decimal
+from urllib.parse import quote, urlencode
 
 import aiohttp
 from yarl import URL
+
+
+def numero(x):
+    """Texto decimal sin notación científica (1.5e-05 -> 0.000015)."""
+    t = format(Decimal(repr(x)), "f")
+    return t.rstrip("0").rstrip(".") if "." in t else t
 
 
 class ErrorBingX(Exception):
@@ -52,25 +59,20 @@ class BingX:
 
     def firmar(self, params):
         p = {**params, "recvWindow": 5000, "timestamp": int(time.time() * 1000)}
+        p = {k: numero(v) if isinstance(v, float) else str(v) for k, v in p.items()}
         orden = sorted(p)
         crudo = "&".join(f"{k}={p[k]}" for k in orden)
         firma = hmac.new(self.secreto.encode(), crudo.encode(), hashlib.sha256).hexdigest()
-        return urlencode([(k, p[k]) for k in orden] + [("signature", firma)])
+        return urlencode([(k, p[k]) for k in orden] + [("signature", firma)], quote_via=quote)
 
     async def privado(self, metodo, ruta, **params):
         intentos = 3 if metodo == "GET" else 1
         for intento in range(intentos):
             await self.limite.esperar()
-            cuerpo = self.firmar(params)
-            cab = {"X-BX-APIKEY": self.clave}
+            # todo va en la URL, también en POST (como ccxt); en el cuerpo fallaba la firma del stopLoss
+            url = URL(f"{self.url_privada}{ruta}?{self.firmar(params)}", encoded=True)
             try:
-                if metodo == "POST":
-                    cab["Content-Type"] = "application/x-www-form-urlencoded"
-                    pet = self.s.post(self.url_privada + ruta, data=cuerpo, headers=cab)
-                else:
-                    url = URL(f"{self.url_privada}{ruta}?{cuerpo}", encoded=True)
-                    pet = self.s.request(metodo, url, headers=cab)
-                async with pet as r:
+                async with self.s.request(metodo, url, headers={"X-BX-APIKEY": self.clave}) as r:
                     d = await r.json(content_type=None)
                     estado = r.status
                 if estado >= 500 or not isinstance(d, dict) or "code" not in d:

@@ -8,7 +8,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from bingx import Desconocido, ErrorBingX
+from bingx import Desconocido, ErrorBingX, numero
 from salidas import indicadores, mejor_stop, nivel_parcial, nueva_posicion, revisar_vela, signo, stop_entrada
 
 log = logging.getLogger("operador")
@@ -167,7 +167,7 @@ class Operador:
         if capital <= self.estado["capital_dia"] * (1 - self.riesgo["max_perdida_dia_pct"] / 100):
             return None, "límite de pérdida diaria"
         if len(self.posiciones) >= self.riesgo["max_posiciones"]:
-            return None, "máximo de posiciones"
+            return None, f"ya hay {len(self.posiciones)} posiciones abiertas (MAX_POSICIONES)"
         if time.time() < self.estado["enfriar"].get(simbolo, 0):
             return None, "moneda en enfriamiento"
         if any(s == simbolo for s, _ in await self.abiertas()):
@@ -175,27 +175,31 @@ class Operador:
         return (capital, libre), ""
 
     async def abrir(self, simbolo, x):
+        """Devuelve el motivo si la señal no se opera (lo demás ya se avisa aquí)."""
         async with self.lock:
             clave = f"{simbolo}|{x['lado']}"
-            if self.estado["senales"].get(clave) == x["time"] or simbolo not in self.contratos:
+            if self.estado["senales"].get(clave) == x["time"]:
                 return
+            if simbolo not in self.contratos:
+                return "no se puede operar por API (o es un contrato USDC)"
             saldo, motivo = await self.puede_abrir(simbolo)
             if not saldo:
-                log.info("%s no se opera: %s", simbolo, motivo)
-                return
+                return motivo
             capital, libre = saldo
             lado, d = x["lado"], 1 if x["lado"] == "LONG" else -1
             p = await self.precio(simbolo)
             riesgo_senal = abs(x["entrada"] - x["stop"])
             if (p - x["stop"]) * d <= 0 or (p - x["entrada"]) * d > 0.3 * riesgo_senal:
-                log.info("%s no se opera: el precio ya se ha movido", simbolo)
-                return
+                return "el precio ya se ha movido"
             stop = self.redondear(simbolo, x["stop"])
             cantidad = calcular_cantidad(capital, p, stop, self.contratos[simbolo], self.riesgo)
             lev = self.riesgo["apalancamiento"]
-            if not cantidad or cantidad * p / lev > libre * 0.9:
-                log.info("%s no se opera: tamaño no válido, stop muy lejos o falta margen", simbolo)
-                return
+            if abs(p - stop) / p > min(self.riesgo["max_stop_pct"] / 100, 0.6 / lev):
+                return "stop demasiado lejos"
+            if not cantidad:
+                return "tamaño por debajo del mínimo de BingX para tu capital y riesgo"
+            if cantidad * p / lev > libre * 0.9:
+                return "falta margen libre"
             try:
                 try:
                     await self.api.privado("POST", "/openApi/swap/v2/trade/marginType",
@@ -209,8 +213,8 @@ class Operador:
                 return
             self.estado["senales"][clave] = x["time"]
             self.guardar()
-            sl = json.dumps({"type": "STOP_MARKET", "stopPrice": stop, "workingType": "MARK_PRICE"},
-                            separators=(",", ":"))
+            # a mano, para que las monedas baratas no salgan como 1.5e-05
+            sl = f'{{"type":"STOP_MARKET","stopPrice":{numero(stop)},"workingType":"MARK_PRICE"}}'
             try:
                 await self.mercado(simbolo, lado, cantidad, cerrar=False, stopLoss=sl)
             except ErrorBingX as e:
