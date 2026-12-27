@@ -1,103 +1,101 @@
-"""Simulación con velas históricas:  python backtest.py BTC-USDT ETH-USDT --velas 6000
-
-Usa las mismas señales y salidas que el bot. Resultado en R (1 R = lo arriesgado).
-"""
-import argparse
-import asyncio
-
-import aiohttp
-
-from bingx import BingX
-from bot import CFG, RIESGO, SALIDA, TF, BASE_URL, MINUTOS
-from estrategia import analizar
-from salidas import indicadores, mejor_stop, nivel_parcial, nueva_posicion, revisar_vela, signo, stop_entrada
-
-DESLIZAMIENTO = 0.0003  # por lado
+"""Prueba la señal de retoque con velas pasadas (misma lógica que los avisos)."""
+from estrategia import retoques
 
 
-def simular(k):
-    res, pos = [], None
-    ind = None
-    for i in range(500, len(k)):
-        v = k[i]
-        if pos:
-            d = signo(pos)
-            fin = None
-            # pesimista: dentro de la vela primero el stop
-            if (v["low"] <= pos["stop"]) if d == 1 else (v["high"] >= pos["stop"]):
-                fin = min(v["open"], pos["stop"]) if d == 1 else max(v["open"], pos["stop"])
-            else:
-                if not pos["parcial_hecho"]:
-                    n = nivel_parcial(pos, ind["base"])
-                    if (v["high"] >= n) if d == 1 else (v["low"] <= n):
-                        f = SALIDA.parcial_pct / 100
-                        pos["cobrado"] = f * (n - pos["entrada"]) * d
-                        pos["resto"] = 1 - f
-                        pos["parcial_hecho"] = True
-                        pos["stop"] = mejor_stop(pos, stop_entrada(pos, SALIDA))
-                ind = indicadores(k[i - 499:i + 1])
-                if revisar_vela(pos, v, ind, SALIDA) or (v["close"] - pos["stop"]) * d <= 0:
-                    fin = v["close"]
-            if fin is not None:
-                coste = 2 * (SALIDA.comision + DESLIZAMIENTO) * pos["entrada"]
-                res.append((pos["cobrado"] + pos["resto"] * (fin - pos["entrada"]) * d - coste) / pos["r"])
-                pos = None
+def simular(velas, cfg, comision_pct=0.05, deslizamiento_pct=0.02):
+    """Operaciones cerradas: entra en cada señal y sale en el stop o en el objetivo.
+
+    La entrada empeora `deslizamiento_pct` (un long entra más caro). El stop y el
+    objetivo no se mueven. La comisión se paga al abrir y al cerrar.
+    """
+    ops = []
+    desl = deslizamiento_pct / 100
+    for x in retoques(velas, cfg):
+        d = 1 if x["lado"] == "LONG" else -1
+        entrada = x["entrada"] * (1 + d * desl)
+        stop, objetivo = x["stop"], x["objetivo"]
+        riesgo = d * (entrada - stop)
+        if riesgo <= 0 or d * (objetivo - entrada) / riesgo < cfg.min_rb:
             continue
-        x = analizar(k[i - 499:i + 1], CFG)
-        if x:
-            dist = abs(x["entrada"] - x["stop"]) / x["entrada"]
-            if dist * 100 <= RIESGO["max_stop_pct"] and dist <= 0.6 / RIESGO["apalancamiento"]:
-                pos = nueva_posicion(x["lado"], x["entrada"], x["stop"], 1, SALIDA, x["time"])
-                pos.update(cobrado=0.0, resto=1.0)
-                ind = indicadores(k[i - 499:i + 1])
-    return res
+        # al toque, el stop puede saltar en la misma vela; con confirmación se entra al cierre
+        for j in range(x["i"] + 1 if cfg.confirmar else x["i"], len(velas)):
+            k = velas[j]
+            if d * (k["low" if d == 1 else "high"] - stop) <= 0:
+                # si la vela ya abre más allá del stop, se sale peor
+                salida = d * min(d * k["open"], d * stop) if j > x["i"] else stop
+                break
+            # en la vela del toque no se sabe el orden, así que no se da el objetivo
+            if j > x["i"] and d * (k["high" if d == 1 else "low"] - objetivo) >= 0:
+                salida = objetivo
+                break
+        else:
+            continue  # sigue abierta: no se cuenta
+        coste = (entrada + salida) * comision_pct / 100
+        r = (d * (salida - entrada) - coste) / riesgo
+        ops.append(dict(lado=x["lado"], calidad=x["calidad"], r=r, time=x["time"]))
+    return ops
 
 
-def resumen(nombre, res):
-    if not res:
-        return f"{nombre:14} sin operaciones"
-    gan, per = sum(r for r in res if r > 0), -sum(r for r in res if r <= 0)
-    total = pico = caida = 0.0
-    for r in res:
-        total += r
-        pico = max(pico, total)
-        caida = max(caida, pico - total)
-    return (f"{nombre:14} ops {len(res):4} · acierto {100 * sum(r > 0 for r in res) / len(res):3.0f}% · "
-            f"total {total:+7.1f} R · media {total / len(res):+.2f} R · "
-            f"factor {gan / per if per else float('inf'):.2f} · peor caída {caida:.1f} R")
+def _linea(ops):
+    n = len(ops)
+    aciertos = sum(o["r"] > 0 for o in ops)
+    return f"{n} op · {100 * aciertos / n:.0f}% aciertos · media {sum(o['r'] for o in ops) / n:+.2f} R"
 
 
-async def historico(api, simbolo, cuantas):
-    velas, fin = {}, None
-    while len(velas) < cuantas:
-        p = {"symbol": simbolo, "interval": TF, "limit": 1440}
-        if fin:
-            p["endTime"] = fin
-        d = await api.publico("/openApi/swap/v3/quote/klines", p)
-        antes = len(velas)
-        for x in d:
-            velas[int(x["time"])] = {"time": int(x["time"]), **{c: float(x[c]) for c in
-                                     ("open", "high", "low", "close", "volume")}}
-        if len(velas) == antes:
-            break
-        fin = min(velas) - 1
-    return [velas[t] for t in sorted(velas)][-cuantas - 1:-1]
+def _racha(ops):
+    racha = peor = 0
+    for o in ops:
+        if o["r"] <= 0:
+            racha += 1
+            peor = max(peor, racha)
+        else:
+            racha = 0
+    return peor
 
 
-async def main():
-    a = argparse.ArgumentParser()
-    a.add_argument("simbolos", nargs="+")
-    a.add_argument("--velas", type=int, default=6000)
-    args = a.parse_args()
-    todas = []
-    async with aiohttp.ClientSession() as s:
-        api = BingX(s, BASE_URL, BASE_URL)
-        for simbolo in args.simbolos:
-            r = simular(await historico(api, simbolo, args.velas))
-            todas += r
-            print(resumen(simbolo, r))
-    print(resumen("TOTAL", todas))
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+def resumen(ops, monedas, dias, tf, comision_pct, deslizamiento_pct=0.02):
+    if not ops:
+        return "📊 Prueba histórica: no hubo operaciones cerradas."
+    ops = sorted(ops, key=lambda o: o["time"])
+    texto = [f"📊 <b>Prueba histórica del 2º toque</b> · {tf}",
+             f"{monedas} monedas · ~{dias:.0f} días · comisión {comision_pct}% por lado · "
+             f"deslizamiento {deslizamiento_pct}% en la entrada",
+             "No incluye funding ni liquidaciones.", ""]
+    media = sum(o["r"] for o in ops) / len(ops)
+    texto.append(f"Total: {_linea(ops)}")
+    if dias > 0:
+        texto.append(f"Entre todas, unos {len(ops) / dias:.1f} cierres por día")
+    ganan = [o["r"] for o in ops if o["r"] > 0]
+    pierden = [-o["r"] for o in ops if o["r"] <= 0]
+    if ganan and pierden:
+        g, p = sum(ganan) / len(ganan), sum(pierden) / len(pierden)
+        factor = sum(ganan) / sum(pierden)
+        texto.append(f"Para no perder hacía falta un {100 * p / (g + p):.0f}% de aciertos")
+        texto.append(f"Lo ganado / lo perdido: {factor:.2f}. Por encima de 1, el conjunto gana.")
+    peor = _racha(ops)
+    texto.append(f"Racha máxima de pérdidas: {peor}. "
+                 "Si no puedes encajar esos stops seguidos, el tamaño es demasiado grande.")
+    mitad = len(ops) // 2
+    if mitad:
+        antes, despues = ops[:mitad], ops[mitad:]
+        m1 = sum(o["r"] for o in antes) / len(antes)
+        m2 = sum(o["r"] for o in despues) / len(despues)
+        texto.append(f"Primera mitad: {m1:+.2f} R · Segunda mitad: {m2:+.2f} R")
+        if m1 > 0 >= m2:
+            texto.append("La segunda mitad no gana: el resultado no se sostuvo. No subas el tamaño.")
+    for lado in ("LONG", "SHORT"):
+        sub = [o for o in ops if o["lado"] == lado]
+        if sub:
+            texto.append(f"{lado}: {_linea(sub)}")
+    for n in range(4):
+        sub = [o for o in ops if o["calidad"] == n]
+        if sub:
+            texto.append(f"{'★' * n}{'☆' * (3 - n)}: {_linea(sub)}")
+    texto.append("")
+    if media <= 0:
+        texto.append("La media no es positiva. No uses dinero real.")
+    else:
+        texto.append("1 R es lo que arriesgas en cada operación. Una media positiva en unos días "
+                     "no basta para subir el tamaño.")
+    texto.append("El pasado no garantiza nada.")
+    return "\n".join(texto)

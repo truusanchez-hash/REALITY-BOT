@@ -1,44 +1,62 @@
-# Bot de reversión BingX → Telegram (avisos, demo o real)
+# Bot de señales BingX → Telegram
 
-## Antes de nada (residentes en España/UE)
-Los futuros perpetuos son derivados (MiFID II); la licencia MiCA de BingX EU no los cubre,
-la CNMV advirtió sobre bingx.com en 2023 y el registro desde la UE está bloqueado desde julio
-de 2026 (según fuentes consultadas en diciembre de 2026; compruébalo). Puedes quedarte sin la
-protección del regulador o con la cuenta restringida.
+Revisa los futuros perpetuos USDT/USDC de BingX y avisa por Telegram.
+Por defecto solo envía señales. Con `OPERAR_REAL=true` abre órdenes reales (ver abajo).
 
-## Señal
-La de siempre: reversión desde EMA55 ± 4 ATR con RSI extremo. Opcional: `PUNTOS_VOLUMEN_MIN`.
+## La señal: 2º toque de banda
+Bandas: EMA 55 ± 4 ATR (las de "Reversal Trap Probability Bands").
 
-## Salida
-1. Stop inicial en BingX, enviado junto con la entrada.
-2. Al tocar la EMA55 o ganar 1R: cierra el 50 % y sube el stop a la entrada (con comisiones).
-3. El resto corre con stop dinámico a 3 ATR del máximo (mínimo en SHORT).
-4. Al llegar a la banda contraria (3 ATR) el stop se ciñe a 1,2 ATR.
-5. Si desde la banda gira (vuelve dentro o RSI extremo con vela contraria): cierra todo.
+- **LONG:** toca la línea verde de abajo → sube a la línea media → vuelve a tocar la verde.
+- **SHORT:** toca la línea roja de arriba → baja a la media → vuelve a tocar la roja.
+- Se anula si llega a la banda contraria o pasan más de 150 velas entre toques.
+- Stop: 1 ATR más allá de la banda. Objetivo: la línea media en el momento del aviso.
+- Estrellas (0 a 3): divergencia RSI, línea media sin tendencia en contra, pico de volumen.
 
-El stop vive en BingX. El parcial y el stop dinámico necesitan el bot encendido.
+## Ganancia y pérdida en cada aviso
+Cada señal indica cuántos USDT pierdes en el stop, cuántos ganas en el objetivo y el precio
+aproximado de liquidación, según `MARGEN_USDT` (20) y `APALANCAMIENTO` (2).
 
-## Riesgo (valores por defecto)
-0,5 % del capital por operación, x3 aislado, 2 posiciones, parada de entradas al perder 3 %
-en el día (UTC), stop máximo 5 %. Un salto de precio o deslizamiento puede superar esas cifras.
+- Supone **margen aislado** e incluye la comisión de 0,05 % al abrir y al cerrar.
+- No incluye funding ni deslizamiento.
+- La liquidación es una estimación: compárala con la que muestra BingX antes de abrir.
+- En la UE el máximo para minoristas en futuros cripto de este tipo es 2x.
 
-## Puesta en marcha, en este orden
-1. `python -m unittest discover tests`
-2. `python backtest.py BTC-USDT ETH-USDT SOL-USDT --velas 6000`
-3. Clave API en BingX: solo lectura + futuros perpetuos, **sin permiso de retiro**.
-4. En BingX activa el modo cobertura (Hedge).
-5. `MODO=demo` con saldo VST durante al menos 2 semanas. Comprueba en BingX que cada posición
-   tiene su stop, que el parcial funciona y que el stop se mueve.
-6. `MODO=real` y `CONFIRMO_DINERO_REAL=SI`, empezando con poco.
+## Instalación (GitHub + Railway)
+1. Telegram: crea el bot con @BotFather y copia el token. Escríbele un mensaje y abre
+   `https://api.telegram.org/bot<TOKEN>/getUpdates` para ver tu `chat.id`.
+2. GitHub: descomprime el zip y sube **los archivos** (no el zip) a un repositorio privado.
+3. Railway: New Project → Deploy from GitHub repo.
+4. En Variables añade `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID` (el resto, ver `.env.example`).
+5. En Settings elige una región de Europa o Asia (BingX restringe EE. UU.).
 
-## Railway
-Variables según `.env.example`. **Añade un Volume** montado en `/data` y pon
-`CARPETA_DATOS=/data`; sin él, al redesplegar el bot olvida sus posiciones (conservan el stop,
-pero dejan de gestionarse). Una sola réplica.
+Nunca subas el token a GitHub.
 
-## Telegram
-`/estado` · `/pausa` · `/seguir` · `/cerrartodo` (solo las posiciones del bot).
+## Prueba histórica
+Al arrancar, el bot prueba la señal en las 40 monedas con más volumen (unos 15 días en 5m)
+y manda el resultado a Telegram. Supone que entras en la banda (o al cierre de la vela de
+confirmación), sales en el stop o el objetivo y pagas 0,05 % por lado. No incluye
+deslizamiento ni funding, y en el modo toque el aviso real llega algo después del toque.
+
+## Ajustes
+| Quiero | Variable |
+|---|---|
+| Cambiar lo que metes o el apalancamiento | `MARGEN_USDT`, `APALANCAMIENTO` |
+| Menos avisos y más filtrados | `CALIDAD_MIN=2` |
+| Esperar una vela a favor antes de avisar | `MODO=confirmado` |
+| Que pesen menos las comisiones | `TIMEFRAME=15m` |
+| Solo monedas con volumen | `MIN_VOLUMEN_24H_USDT=2000000` |
+| Recuperar también la señal anterior | `ESTRATEGIA=ambas` |
+
+En modo toque el bot escanea sin parar. Con todas las monedas una vuelta tarda unos 2 minutos,
+así que el aviso puede llegar con ese retraso.
 
 ## Licencia
-Estrategia adaptada de "Reversal Trap Probability Bands" © BigBeluga, CC BY-NC-SA 4.0.
-Uso no comercial y misma licencia para las copias.
+Estrategia adaptada de "Reversal Trap Probability Bands" © BigBeluga,
+CC BY-NC-SA 4.0. Uso no comercial y misma licencia para las copias.
+
+## Dinero real
+- Variables: `OPERAR_REAL=true`, `BINGX_API_KEY`, `BINGX_API_SECRET` (permiso de futuros, sin retiro).
+- Añade un Volume en `/data` y pon `ESTADO_PATH=/data/estado.json`.
+- Entrada a mercado con stop y objetivo en la misma orden, margen aislado.
+- Límites: `MAX_POSICIONES`, `MAX_OPERACIONES_DIA`, `MAX_PERDIDA_DIA_USDT` (frena entradas, no cierra).
+- Telegram: `/estado` `/pausa` `/reanudar` `/cerrar_todo`.

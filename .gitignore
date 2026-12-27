@@ -1,4 +1,4 @@
 .env
 __pycache__/
 *.pyc
-datos/
+estado*.json
